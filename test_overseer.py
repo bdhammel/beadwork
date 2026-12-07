@@ -135,12 +135,12 @@ def check_asks_and_targets() -> None:
           "an ask is the text from an actions or decisions heading, or a needs input line, and plain prose is no ask")
     ov.refresh(db, [session(A, "charts", state="working")], {}, {}, NOW + 1)
     working = keys(db)
-    ov.refresh(db, [session(A, "charts", state="done")], {}, {}, NOW + 2)
+    ov.refresh(db, [{**session(A, "charts", state="blocked"), "status": "busy"}], {}, {}, NOW + 2)
     waiting = keys(db)
     ov.record_hook(db, {**stop, "last_assistant_message": "result: the login worked."}, NOW + 3)
     ov.refresh(db, [session(A, "charts", state="done")], {}, {}, NOW + 4)
     check(working == set() and len(waiting) == 1 and next(iter(waiting)).startswith("ask:aaaaaaaa:") and keys(db) == set(),
-          "a session's ask reports once its turn has ended, and clears when its next final message asks nothing")
+          "a session's ask reports once its turn has ended, even while a background job keeps it busy, and clears when its next final message asks nothing")
 
     both = [session(A, "charts"), session(B, "tables")]
     publish = {"hook_event_name": "PostToolUse", "cwd": "/work", "tool_name": "mcp__claude-artifacts__publish_files",

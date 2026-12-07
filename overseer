@@ -46,6 +46,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import time
@@ -55,6 +56,7 @@ sys.path.insert(0, HERE)
 import bead_model as bm  # noqa: E402  the import follows the path insert, which finds the module beside a symlinked script
 
 DB_PATH = os.environ.get("OVERSEER_DB") or os.path.expanduser("~/.claude/overseer/registry.db")
+WATCH_PID = os.path.join(os.path.dirname(DB_PATH), "watch.pid")
 OVERSEER_NAME = "overseer"
 WORKER_MODEL = os.environ.get("OVERSEER_WORKER_MODEL", "opus")
 MAX_WORKERS = int(os.environ.get("OVERSEER_MAX_WORKERS", "4"))
@@ -396,7 +398,8 @@ def refresh(db, sessions: list[dict], beads: dict[str, dict], prs: dict[str, dic
                                                + " and ".join(label(s) for s in live) + ", latest write last")
     for a in db.execute("SELECT a.*, s.short_id, s.name, s.state, s.status, s.kind, s.listed FROM asks a "
                         "JOIN sessions s USING (session_id)").fetchall():
-        if a["listed"] and a["state"] != "working" and a["status"] != "busy":
+        # `status` stays busy while a background job runs after the turn has ended, so only `state` gates an ask.
+        if a["listed"] and a["state"] != "working":
             digest = hashlib.sha1(a["text"].encode()).hexdigest()[:8]
             current[f"ask:{a['short_id']}:{digest}"] = ("ask", f"{label(a)} waits on its user:\n{a['text']}")
     for c in open_claims:
@@ -482,6 +485,8 @@ def cmd_refresh(_args) -> int:
 def cmd_watch(args) -> int:
     """Block until an unhandled event exists, the machine has no other live session, or the time limit passes."""
     db, started, idle_since = connect(), time.time(), None
+    with open(WATCH_PID, "w") as f:
+        f.write(str(os.getpid()))
     while True:
         beads, now = refresh_live(db), time.time()
         if db.execute("SELECT 1 FROM events WHERE handled_at IS NULL").fetchone():
@@ -592,8 +597,12 @@ def cmd_stop(_args) -> int:
     running = overseer_sessions()
     for s in running:
         subprocess.run(["claude", "stop", s["id"]], env=bm.child_env(), stdin=subprocess.DEVNULL, check=False)
-    # Stopping a session leaves its background watch running, so the watch is ended here by its command line.
-    subprocess.run(["pkill", "-f", "overseer watch"], stdin=subprocess.DEVNULL, check=False)
+    # Stopping a session leaves its background watch running, so the watch is ended here by the pid it recorded.
+    try:
+        with open(WATCH_PID) as f:
+            os.kill(int(f.read()), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
     print(f"stopped {len(running)} overseer session(s). The registry keeps its state.")
     return 0
 
