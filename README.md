@@ -2,10 +2,10 @@
 
 **Summary.** beadwork holds the rules for writing beads, issues in the
 [beads](https://github.com/gastownhall/beads) tracker (`bd`), together with the terminal board
-that reads them. The rules in `rules/beads.md` fix the format of a bead: its labels, its
+that reads them and the overseer that coordinates the sessions working on them. The rules in `rules/beads.md` fix the format of a bead: its labels, its
 `## Summary` and `## If skipped` sections, its dated notes and its close reason. `bd-tui`
 parses that format to show the beads that Claude is working on and the beads that need you,
-in a tmux pane beside `claude agents`. Both live in one repo, so that a change to the format and
+in a tmux pane beside `claude agents`. The rules, the board and the overseer live in one repo, so that a change to the format and
 the board that reads it is one commit. It is a working personal tool.
 
 ## What you can do with it
@@ -14,6 +14,8 @@ the board that reads it is one commit. It is a working personal tool.
 - Write or re-judge a bead's `## If skipped` section and priority. See [Commands](#commands).
 - See what is in progress and what needs you, mark results reviewed, and change a bead's
   status. See [Keys](#keys).
+- Keep two Claude sessions from doing the same bead, and see every session that waits on
+  you. See [The overseer](#the-overseer).
 - Check the board against a synthetic export or your own. See [Test it](#test-it).
 
 ## What is in this directory
@@ -25,7 +27,10 @@ the board that reads it is one commit. It is a working personal tool.
 | `bead_model.py` | A standard-library module that derives each bead's fields from `bd export` and makes every `bd` and `claude` call |
 | `if_skipped.py` | Writes a bead's `## If skipped` section and sets the priority that its lines justify |
 | `test_bd_tui.py` | Headless checks on a synthetic export, and on your own export with `--live` |
-| `install.sh` | Links `rules/beads.md` into `~/.claude/rules` and `bd-tui` into `~/.local/bin` |
+| `overseer` | The session registry, its hooks and the commands that the overseer agent runs, as a standard-library script |
+| `agents/overseer.md` | The overseer agent's definition: its model, its tools and its instructions |
+| `test_overseer.py` | Checks of the registry, the hooks and the shell guard on synthetic sessions |
+| `install.sh` | Links the rules into `~/.claude/rules`, the agent into `~/.claude/agents`, and `bd-tui` and `overseer` into `~/.local/bin` |
 
 ## Before you begin
 
@@ -45,7 +50,8 @@ the board that reads it is one commit. It is a working personal tool.
    ~/dev/beadwork/install.sh
    ```
 
-   Expected: one `Linked:` line for `~/.claude/rules/beads.md` and one for `~/.local/bin/bd-tui`.
+   Expected: one `Linked:` line for each of `~/.claude/rules/beads.md`, `~/.local/bin/bd-tui`,
+   `~/.local/bin/overseer` and `~/.claude/agents/overseer.md`.
 
 2. Inside tmux, open the board beside `claude agents`.
 
@@ -65,6 +71,74 @@ the board that reads it is one commit. It is a working personal tool.
 | Read a saved `bd export` instead of running `bd` | `bd-tui --export FILE` |
 | Reread the beads every 120 s instead of every 60 s, or only on `r` with `0` | `bd-tui --refresh 120` |
 | Write a bead's `## If skipped` section and priority, or print it without writing with `--dry-run` | `~/dev/beadwork/if_skipped.py <id> --today <YYYY-MM-DD> --priority <0-3> --why "<reason>"` |
+
+## The overseer
+
+The overseer is a Claude session that coordinates the other sessions on the machine and
+writes no code. The overseer exists because every session claims a bead as the same `bd`
+actor, the one person who runs every session, so `bd` does not refuse a second session that
+claims a bead another session already holds.
+
+The overseer reads a registry. The registry is a SQLite database that records each listed
+session, the beads the session holds, the artifacts and docs the session wrote, and the part
+of the session's final message that asks you for something. A worker is a Claude session
+that the overseer starts on one bead.
+
+```mermaid
+flowchart LR
+    S["Every Claude session"] -- "hooks: claim, publish, final message" --> R[("Registry<br>SQLite")]
+    L["claude agents, bd export,<br>pull requests"] -- "overseer watch" --> R
+    R -- "wakes only on an event" --> O["Overseer session<br>no file edits"]
+    O -- "message" --> S
+    O -- "notification" --> Y["You"]
+    O -- "overseer dispatch" --> W["Worker session<br>one bead"]
+```
+
+*Hooks and a script fill the registry, so the overseer model runs only when an event needs a
+judgment.*
+
+For example, a session runs `bd update ent-aaa.4 --claim` while another live session holds
+`ent-aaa.4`. The PostToolUse hook, which runs after each shell command, records the claim and
+tells the second session at once which session holds the bead. `overseer watch` is the command
+that the overseer session runs in the background. Every 120 seconds it reads `claude agents`,
+`bd export` and your pull requests into the registry, and it exits when an event appears. Its
+next read reports the event `dup:ent-aaa.4`. The overseer then picks the session that is
+further along, and messages both.
+
+| The registry reports | When | What the overseer does |
+|---|---|---|
+| `dup:<bead>` | Two live sessions hold one bead | Messages both, and names the one that continues |
+| `res:<target>` | Two live sessions wrote one artifact or doc within a day | Messages both to read the live version before the next write |
+| `ask:<session>` | A session ended its turn with a heading that contains `Actions for you` or `Decisions for you`, or with a `needs input:` or `Needs from <name>:` line | Sends you one notification that lists every waiting session |
+| `orphan:<bead>` | A bead is in progress and its session is gone | Tells you, because the overseer may not unclaim a bead |
+| `done:<bead>` | A worker that the overseer dispatched closed its bead | Reads the close reason and dispatches the next ready bead |
+
+| Do this | Run |
+|---|---|
+| Add the two hooks to `~/.claude/settings.json`, with a backup beside it | `overseer install-hook` |
+| Start the one overseer session, which watches every session | `overseer start` |
+| Start the overseer session and dispatch the ready beads of one epic to workers | `overseer start <epic id>` |
+| Read the registry yourself, with no overseer running | `overseer status` |
+| Stop the overseer and keep the registry | `overseer stop` |
+| Remove the hooks | `overseer uninstall-hook` |
+
+The overseer runs on `claude-fable-5-2`, which `agents/overseer.md` sets, and the workers run
+on Opus. Set
+`OVERSEER_WORKER_MODEL` to change the workers' model and `OVERSEER_MAX_WORKERS` to change the
+cap of 4 live workers. The registry is `~/.claude/overseer/registry.db`.
+
+Three limits apply:
+
+- **The overseer cannot stop a session.** The overseer only sends the session a message, and
+  a session can ignore a message.
+- **The shell guard is a filter on command text.** `agents/overseer.md` gives the overseer no
+  edit tools, and a hook refuses every shell command that is not on the overseer's list of
+  allowed commands. The Claude Code docs say that matching command text is not a security
+  boundary, so a command that the filter fails to parse as written could still change a file.
+- **An edit that you make to an artifact or doc in a browser is invisible to the registry.**
+  The hooks see only the writes that a Claude session makes.
+- **A session whose turn has ended makes no event.** A session that claims a bead held by
+  such a session is told so at the claim, and the overseer hears nothing.
 
 ## Keys
 
@@ -168,6 +242,7 @@ Run the checks from the repo directory. Expected: `all checks passed` and exit c
 
 ```bash
 cd ~/dev/beadwork
+./test_overseer.py        # 18 checks of the registry, the hooks and the shell guard, on synthetic sessions
 ./test_bd_tui.py          # 81 checks on a synthetic export, with a fake bd for the status menu
 ./test_bd_tui.py --live   # also checks the tree and renders every bead in your own export, read-only
 ./test_bd_tui.py --bd     # also moves a bead through every status change in a throwaway bd database

@@ -299,8 +299,12 @@ def start_refusal(bead: dict) -> str:
     return ""
 
 
-def launch_session(bead_id: str, ask: str, mode: str, cwd: str = SESSION_CWD) -> dict:
-    """Start a background Claude session on one bead and return its short id and name."""
+def launch_session(bead_id: str, ask: str, mode: str, cwd: str = SESSION_CWD, model: str = "") -> dict:
+    """Start a background Claude session on one bead and return its short id and name.
+
+    `model` pins the session's model, which the overseer uses for its workers. The board passes none, so its
+    sessions start on the user's default model.
+    """
     if not BEAD_ID.match(bead_id):
         raise ValueError(f"not a bead id: {bead_id!r}")
     # An empty ask would start a full work session, or a multi-agent run on a mode:ultracode bead.
@@ -314,7 +318,8 @@ def launch_session(bead_id: str, ask: str, mode: str, cwd: str = SESSION_CWD) ->
     effort, keywords = session_start(mode)
     prompt = launch_prompt(bead, ask, keywords)
     # The prompt always starts with a keyword or "This session", so claude never reads it as a flag.
-    out = subprocess.run(["claude", "--bg", "--agent", "claude", "--effort", effort, "--name", name, prompt], cwd=cwd,
+    pin = ["--model", model] if model else []
+    out = subprocess.run(["claude", "--bg", "--agent", "claude", *pin, "--effort", effort, "--name", name, prompt], cwd=cwd,
                          env=child_env(), stdin=subprocess.DEVNULL, capture_output=True, text=True,
                          timeout=60, check=True)
     m = BACKGROUNDED.search(out.stdout)

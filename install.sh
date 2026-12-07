@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Link the bead rules into ~/.claude/rules and the board onto PATH, from wherever this repo is cloned.
+# Link the bead rules into ~/.claude/rules, the overseer agent into ~/.claude/agents, and the board and the overseer
+# command onto PATH, from wherever this repo is cloned. The overseer's hooks are a separate step: overseer install-hook.
 # Run it again after moving the clone. A real file in a link's place is kept as <name>.bak.
 set -euo pipefail
 
@@ -7,6 +8,8 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 links=(
     "rules/beads.md:.claude/rules/beads.md"
     "bd-tui:.local/bin/bd-tui"
+    "overseer:.local/bin/overseer"
+    "agents/overseer.md:.claude/agents/overseer.md"
 )
 
 for item in "${links[@]}"; do

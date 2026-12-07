@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Keep a registry of every open Claude session, the beads it holds and the phase of each, for the overseer agent.
+
+The overseer agent (agents/overseer.md) writes no code. It reads this registry, messages sessions that overlap,
+tells Ben which sessions wait on him, and dispatches one worker session per bead. This script does everything
+that needs no judgment, so that the model runs only when something changed:
+
+  overseer status              refresh the registry and print it: sessions, beads, phases, open events, decisions
+  overseer watch               block until an event needs the overseer, then print the status and exit
+  overseer ack KEY...          mark events as handled, so that watch does not report them again
+  overseer decide SUBJECT DETAIL   record a decision before acting on it; `decisions` lists, `resolve ID` closes
+  overseer dispatch BEAD [ASK]     start a worker session on one bead, unless the worker cap is reached
+  overseer start [EPIC]        start the one overseer session, in the background; `stop` stops it
+  overseer install-hook        add the two hooks to ~/.claude/settings.json; `uninstall-hook` removes them
+  overseer hook                the hook itself: reads a PostToolUse or Stop payload on stdin
+  overseer guard               the overseer agent's PreToolUse hook: refuses any shell command off its list
+
+The registry is one SQLite file, ~/.claude/overseer/registry.db, or the path in OVERSEER_DB. Three sources fill it:
+
+  - The PostToolUse hook runs in every session. It records `bd update <id> --claim` as a claim, `bd close` and
+    `bd unclaim` as a release, and each publish to an artifact or a doc as a write to that shared target. When
+    another live session already holds the bead or wrote the target, the hook tells the session at once.
+  - The Stop hook records the part of a session's final message that asks its user for an action or a decision.
+  - refresh() reads `claude agents --json`, `bd export` and the user's recent pull requests, and derives each
+    bead's phase from them, so that a worker never has to report its own progress.
+
+A session is live when it is working, blocked or running a turn, or when it is an interactive session that is still
+listed. A background session whose turn has ended is parked: it still holds its beads and can resume, so a session
+that claims one of them is told, but only two live sessions on one bead make an event for the overseer.
+Only the standard library is used, so the hook starts fast and needs no venv.
+"""
+from __future__ import annotations
+
+import sys
+
+# The hooks run under whatever python3 is first on PATH. On a Python older than 3.11 the hook exits in silence, because
+# a crash here would show in every session on the machine, and the guard refuses, because it must never fail open.
+if sys.version_info < (3, 11):
+    sys.exit({"hook": 0, "guard": 2}.get("".join(sys.argv[1:2]), "overseer needs Python 3.11 or later"))
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import bead_model as bm  # noqa: E402  the import follows the path insert, which finds the module beside a symlinked script
+
+DB_PATH = os.environ.get("OVERSEER_DB") or os.path.expanduser("~/.claude/overseer/registry.db")
+OVERSEER_NAME = "overseer"
+WORKER_MODEL = os.environ.get("OVERSEER_WORKER_MODEL", "opus")
+MAX_WORKERS = int(os.environ.get("OVERSEER_MAX_WORKERS", "4"))
+AUTOCOMPACT_TOKENS = "150000"  # the overseer's context is re-read on every wake, so a small window keeps a wake cheap
+RESOURCE_WINDOW_S = 24 * 3600  # two sessions overlap on a shared target when both wrote it within this window
+PR_CACHE_S = 300
+ASK_MAX = 1500
+# The tools whose calls write to a target that several sessions can share, and the kind each target is recorded as.
+RESOURCE_TOOLS = (
+    (re.compile(r"^mcp__claude-artifacts__(?:publish_files|publish_version|edit_version)$"), "artifact"),
+    (re.compile(r"^mcp__.*Claude_Docs__(?:update|batch)$"), "doc"),
+    (re.compile(r"^mcp__.*Google_Drive__update_file$"), "drive"),
+)
+HOOK_MATCHER = (r"^(?:Bash|mcp__claude-artifacts__(?:publish_files|publish_version|edit_version)"
+                r"|mcp__.*Claude_Docs__(?:update|batch)|mcp__.*Google_Drive__update_file)$")
+HOOK_COMMAND = "$HOME/.local/bin/overseer hook"
+# A bd subcommand inside a shell command, with its arguments up to the next shell separator.
+BD_CALL = re.compile(r"(?:^|[\s;&|(])bd\s+(update|close|unclaim)\b([^;&|\n]*)")
+# Where a final message starts asking its user: a heading that names actions or decisions for the reader, or a
+# `needs input:` or `Needs from <name>:` line. The text from the first match to the end is the ask.
+ASK_RE = re.compile(os.environ.get(
+    "OVERSEER_ASK_RE",
+    r"(?im)^(?:#{1,4}\s.*(?:actions|decisions) for you.*|needs input:.*|needs from [a-z]+:.*)$"))
+LIVE_STATES = ("working", "blocked")
+# The shell commands the overseer agent may run. bd and claude are limited further in guard_refusal().
+GUARD_ALLOWED = {"bd", "claude", "overseer", "git", "gh", "date", "echo", "true",
+                 "head", "tail", "grep", "wc", "jq", "cut"}  # the last six only filter another command's output
+GUARD_BD_REFUSED = {"close", "delete", "reclaim", "unclaim", "reopen", "assign", "import", "restore", "merge-slot"}
+GUARD_BD_FLAGS = {"--claim", "--force", "-s", "--status", "-a", "--assignee"}
+GUARD_CLAUDE = {"agents", "logs"}
+GUARD_GIT = {"status", "log", "diff", "show", "rev-parse", "rev-list", "ls-files", "fetch"}
+GUARD_GH = {("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "status"), ("pr", "diff"),
+            ("run", "view"), ("run", "list")}
+GUARD_OVERSEER = {"status", "watch", "ack", "decide", "decisions", "resolve", "dispatch", "refresh"}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS sessions (session_id TEXT PRIMARY KEY, short_id TEXT, name TEXT, cwd TEXT, kind TEXT,
+    state TEXT, status TEXT, started_at INTEGER, last_seen REAL, listed INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS claims (session_id TEXT, bead_id TEXT, source TEXT, claimed_at REAL, released_at REAL,
+    PRIMARY KEY (session_id, bead_id));
+CREATE TABLE IF NOT EXISTS resources (session_id TEXT, resource TEXT, first_at REAL, last_at REAL, writes INTEGER,
+    PRIMARY KEY (session_id, resource));
+CREATE TABLE IF NOT EXISTS asks (session_id TEXT PRIMARY KEY, text TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS dispatched (short_id TEXT PRIMARY KEY, bead_id TEXT, at REAL);
+CREATE TABLE IF NOT EXISTS events (key TEXT PRIMARY KEY, kind TEXT, detail TEXT, first_at REAL, handled_at REAL);
+CREATE TABLE IF NOT EXISTS decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL, subject TEXT, detail TEXT,
+    resolved_at REAL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+
+def connect(path: str | None = None) -> sqlite3.Connection:
+    """Open the registry, creating the file and its tables on first use."""
+    path = path or DB_PATH
+    if path != ":memory:":
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    db = sqlite3.connect(path, timeout=5)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA)
+    return db
+
+
+def is_live(s) -> bool:
+    """A session is acting now when it is working, blocked or running a turn, or is a listed interactive session.
+
+    `state` follows the last message a background session wrote, and `status` follows whether a turn is running, so a
+    session reads as live on either one.
+    """
+    if not s or not s["listed"]:
+        return False
+    return s["state"] in LIVE_STATES or s["status"] == "busy" or s["kind"] != "background"
+
+
+def can_resume(s) -> bool:
+    """A listed session that has not stopped or failed still holds its beads, even when its turn has ended."""
+    return bool(s and s["listed"] and s["state"] not in ("failed", "stopped"))
+
+
+def upsert_sessions(db, sessions: list[dict], now: float) -> None:
+    """Record what `claude agents --json --all` lists, and mark every other known session as no longer listed."""
+    db.execute("UPDATE sessions SET listed = 0")
+    for s in sessions:
+        sid = s.get("sessionId") or s.get("id")
+        if not sid:
+            continue
+        db.execute(
+            "INSERT INTO sessions (session_id, short_id, name, cwd, kind, state, status, started_at, last_seen, listed) "
+            "VALUES (?,?,?,?,?,?,?,?,?,1) ON CONFLICT(session_id) DO UPDATE SET short_id=excluded.short_id, "
+            "name=excluded.name, cwd=excluded.cwd, kind=excluded.kind, state=excluded.state, status=excluded.status, "
+            "started_at=excluded.started_at, last_seen=excluded.last_seen, listed=1",
+            (sid, s.get("id") or sid[:8], s.get("name"), s.get("cwd"), s.get("kind"), s.get("state"), s.get("status"),
+             int(s.get("startedAt") or 0), now))
+
+
+def holders(db, bead_id: str, but: str = "", parked: bool = False) -> list:
+    """The live sessions, other than `but`, that hold an unreleased claim on the bead, earliest claim first.
+
+    With `parked`, the list also holds sessions whose turn has ended and that can still resume.
+    """
+    rows = db.execute(
+        "SELECT s.*, c.claimed_at FROM claims c JOIN sessions s USING (session_id) "
+        "WHERE c.bead_id = ? AND c.released_at IS NULL AND c.session_id != ? ORDER BY c.claimed_at", (bead_id, but))
+    return [r for r in rows if (can_resume(r) if parked else is_live(r))]
+
+
+def writers(db, resource: str, now: float, but: str = "") -> list:
+    """The live sessions, other than `but`, that wrote the shared target inside the overlap window."""
+    rows = db.execute(
+        "SELECT s.*, r.last_at FROM resources r JOIN sessions s USING (session_id) "
+        "WHERE r.resource = ? AND r.session_id != ? AND r.last_at >= ? ORDER BY r.last_at",
+        (resource, but, now - RESOURCE_WINDOW_S))
+    return [r for r in rows if is_live(r)]
+
+
+def label(s) -> str:
+    """How a session is named to another session or to Ben: its short id and its name."""
+    return f'{s["short_id"]} "{s["name"] or "unnamed"}"'
+
+
+# ---------- the hook ----------
+
+def bd_calls(command: str) -> list[tuple[str, list[str]]]:
+    """Each claim or release in a shell command, in order, as ("claim" or "release", bead ids)."""
+    out = []
+    for verb, args in BD_CALL.findall(command):
+        if "--help" in args:
+            continue
+        ids = bm.BEAD_RE.findall(args.split("--reason")[0].split("--append-notes")[0])
+        if verb == "update" and "--claim" in args.split():
+            out.append(("claim", ids))
+        elif verb in ("close", "unclaim"):
+            out.append(("release", ids))
+    return [(what, ids) for what, ids in out if ids]
+
+
+def find_key(value, key: str):
+    """The first string under `key` anywhere in a tool response, which may be a dict, a list or a JSON string."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    if isinstance(value, dict):
+        if isinstance(value.get(key), str):
+            return value[key]
+        value = list(value.values())
+    if isinstance(value, list):
+        for v in value:
+            found = find_key(v, key)
+            if found:
+                return found
+    return None
+
+
+def resource_of(tool: str, tool_input: dict, tool_response) -> str | None:
+    """The shared target that a tool call wrote, such as artifact:<slug>, or None when the tool writes none."""
+    kind = next((k for pattern, k in RESOURCE_TOOLS if pattern.match(tool)), None)
+    if not kind:
+        return None
+    container = tool_input.get("container") if isinstance(tool_input.get("container"), dict) else {}
+    target = (tool_input.get("slug") or container.get("id") or tool_input.get("fileId") or tool_input.get("file_id")
+              or find_key(tool_response, "slug") or find_key(tool_response, "id"))
+    return f"{kind}:{target}" if target else None
+
+
+def ask_in(message: str) -> str:
+    """The part of a final message that asks its user for an action or a decision, or "" when it asks nothing."""
+    m = ASK_RE.search(message or "")
+    return message[m.start():].strip()[:ASK_MAX] if m else ""
+
+
+def ensure_session(db, payload: dict, now: float) -> str:
+    """Make sure the session that fired the hook has a row, because a claim can arrive before the next refresh."""
+    sid = payload["session_id"]
+    db.execute("INSERT OR IGNORE INTO sessions (session_id, short_id, cwd, last_seen, listed, kind, state) "
+               "VALUES (?,?,?,?,1,'unknown','working')", (sid, sid[:8], payload.get("cwd"), now))
+    return sid
+
+
+def record_hook(db, payload: dict, now: float, list_sessions=None) -> str:
+    """Record one hook payload, and return the text to show the session, or "" when no other session overlaps."""
+    event = payload.get("hook_event_name")
+    if not payload.get("session_id"):
+        return ""
+    if event == "Stop":
+        sid, ask = ensure_session(db, payload, now), ask_in(payload.get("last_assistant_message") or "")
+        if ask:
+            db.execute("INSERT INTO asks VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET text=excluded.text, "
+                       "at=excluded.at", (sid, ask, now))
+        else:
+            db.execute("DELETE FROM asks WHERE session_id = ?", (sid,))
+        db.commit()
+        return ""
+    if event != "PostToolUse":
+        return ""
+    tool, tool_input = payload.get("tool_name") or "", payload.get("tool_input") or {}
+    claims, resource = [], None
+    if tool == "Bash":
+        command = tool_input.get("command") or ""
+        claims = bd_calls(command) if "bd" in command else []
+    else:
+        resource = resource_of(tool, tool_input, payload.get("tool_response"))
+    if not claims and not resource:
+        return ""
+    sid = ensure_session(db, payload, now)
+    claimed = []
+    for what, ids in claims:
+        for bead_id in ids:
+            if what == "claim":
+                db.execute("INSERT INTO claims VALUES (?,?,'hook',?,NULL) ON CONFLICT(session_id, bead_id) "
+                           "DO UPDATE SET released_at = NULL", (sid, bead_id, now))
+                claimed.append(bead_id)
+            else:
+                db.execute("UPDATE claims SET released_at = ? WHERE session_id = ? AND bead_id = ? "
+                           "AND released_at IS NULL", (now, sid, bead_id))
+    if resource:
+        db.execute("INSERT INTO resources VALUES (?,?,?,?,1) ON CONFLICT(session_id, resource) DO UPDATE SET "
+                   "last_at = excluded.last_at, writes = writes + 1", (sid, resource, now, now))
+    db.commit()
+    # The session list is read only when another session's row exists, so that almost every hook call stays local.
+    overlaps = [b for b in claimed if db.execute(
+        "SELECT 1 FROM claims WHERE bead_id = ? AND session_id != ? AND released_at IS NULL", (b, sid)).fetchone()]
+    shared = resource and db.execute("SELECT 1 FROM resources WHERE resource = ? AND session_id != ?",
+                                     (resource, sid)).fetchone()
+    if not overlaps and not shared:
+        return ""
+    if list_sessions:
+        upsert_sessions(db, list_sessions(), now)
+        db.commit()
+    notes = []
+    for bead_id in overlaps:
+        others = holders(db, bead_id, but=sid, parked=True)
+        active = [o for o in others if is_live(o)]
+        if active:
+            notes.append(f"Bead {bead_id} is already held by another live session: "
+                         f"{', '.join(label(o) for o in active)}. The session that claimed first continues by default. "
+                         f"Stop work on {bead_id} and say so in your reply, unless your user told you to take the bead over.")
+        elif others:
+            notes.append(f"Bead {bead_id} was claimed earlier by {', '.join(label(o) for o in others)}, whose turn has "
+                         "ended and which can still resume. Read the bead's newest dated note before you change anything, "
+                         "and tell your user that this session takes the bead over.")
+    if shared:
+        others = writers(db, resource, now, but=sid)
+        if others:
+            notes.append(f"Another live session also writes to {resource}: {', '.join(label(o) for o in others)}. "
+                         "Read the live version before your next write, and tell your user that two sessions edit it.")
+    return "\n".join(notes)
+
+
+def cmd_hook(_args) -> int:
+    """Run as a hook. A hook must never break the session that fired it, so every failure exits 0 in silence."""
+    try:
+        payload = json.load(sys.stdin)
+        db = connect()
+        note = record_hook(db, payload, time.time(), list_sessions=lambda: bm.list_sessions(True))
+        if note:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": note}}))
+    except Exception:  # noqa: BLE001  any failure here would otherwise surface in every session on the machine
+        pass
+    return 0
+
+
+# ---------- refresh ----------
+
+def fetch_prs(db, now: float) -> dict[str, dict]:
+    """The user's pull requests updated in the last 30 days, keyed by head branch. Cached, and {} when gh fails."""
+    cached = db.execute("SELECT value FROM meta WHERE key = 'prs'").fetchone()
+    if cached:
+        at, prs = json.loads(cached["value"])
+        if now - at < PR_CACHE_S:
+            return prs
+    since = (datetime.datetime.fromtimestamp(now, datetime.UTC) - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    query = ("query($q:String!){search(query:$q,type:ISSUE,first:100){nodes{... on PullRequest"
+             "{headRefName url isDraft state}}}}")
+    try:
+        out = subprocess.run(["gh", "api", "graphql", "-f", f"query={query}", "-f", f"q=is:pr author:@me updated:>={since}"],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30, check=True).stdout
+        prs = {n["headRefName"]: n for n in json.loads(out)["data"]["search"]["nodes"] if n.get("headRefName")}
+    except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError):
+        return {}
+    db.execute("INSERT INTO meta VALUES ('prs', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+               (json.dumps([now, prs]),))
+    return prs
+
+
+def phase_of(bead_id: str, bead: dict | None, prs: dict[str, dict]) -> str:
+    """Where a bead's work stands, read from the tracker and the pull request on the bead's branch."""
+    if bead is None:
+        return "unknown"
+    if bead["status"] == "closed":
+        return "closed"
+    pr = next((p for branch, p in prs.items() if re.search(rf"(?:^|/){re.escape(bead_id)}(?:-|$)", branch)), None)
+    if pr:
+        state = "merged" if pr["state"] == "MERGED" else "pr-closed" if pr["state"] == "CLOSED" else \
+            "pr-draft" if pr["isDraft"] else "pr-open"
+        return f'{state} {pr["url"].rsplit("/", 3)[-3]}#{pr["url"].rsplit("/", 1)[-1]}'
+    return "claimed" if bead["status"] == "in_progress" else bead["status"]
+
+
+def role_of(db, s) -> str:
+    """overseer for the overseer session, worker for a session the overseer dispatched, and "" for any other."""
+    if s["name"] == OVERSEER_NAME:
+        return "overseer"
+    return "worker" if db.execute("SELECT 1 FROM dispatched WHERE short_id = ?", (s["short_id"],)).fetchone() else ""
+
+
+def refresh(db, sessions: list[dict], beads: dict[str, dict], prs: dict[str, dict], now: float) -> None:
+    """Bring the registry up to date with the session list and the tracker, and recompute the open events."""
+    upsert_sessions(db, sessions, now)
+    rows = db.execute("SELECT * FROM sessions WHERE listed = 1").fetchall()
+    for s in rows:
+        # A session that the board or the overseer started carries its bead id at the start of its name.
+        first = (s["name"] or "").split(" ")[0]
+        sent = db.execute("SELECT bead_id FROM dispatched WHERE short_id = ?", (s["short_id"],)).fetchone()
+        for bead_id, source in ((first, "name"), (sent["bead_id"] if sent else "", "dispatch")):
+            if bead_id in beads:
+                db.execute("INSERT OR IGNORE INTO claims VALUES (?,?,?,?,NULL)",
+                           (s["session_id"], bead_id, source, (s["started_at"] or now * 1000) / 1000))
+    for c in db.execute("SELECT DISTINCT bead_id FROM claims WHERE released_at IS NULL").fetchall():
+        if beads.get(c["bead_id"], {}).get("status") == "closed":
+            db.execute("UPDATE claims SET released_at = ? WHERE bead_id = ? AND released_at IS NULL", (now, c["bead_id"]))
+        elif beads and c["bead_id"] not in beads:
+            # The hook reads bead ids from command text, so a hyphenated word can look like one. The tracker decides.
+            db.execute("DELETE FROM claims WHERE bead_id = ?", (c["bead_id"],))
+
+    current: dict[str, tuple[str, str]] = {}
+    open_claims = db.execute("SELECT c.*, s.short_id, s.name, s.state, s.kind, s.listed FROM claims c "
+                             "JOIN sessions s USING (session_id) WHERE c.released_at IS NULL").fetchall()
+    for bead_id in sorted({c["bead_id"] for c in open_claims}):
+        live = holders(db, bead_id)
+        if len(live) > 1:
+            current[f"dup:{bead_id}"] = ("dup", f"{bead_id} ({phase_of(bead_id, beads.get(bead_id), prs)}) is held by "
+                                         + " and ".join(label(s) for s in live) + ", earliest claim first")
+    for r in db.execute("SELECT DISTINCT resource FROM resources WHERE last_at >= ?", (now - RESOURCE_WINDOW_S,)):
+        live = writers(db, r["resource"], now)
+        if len(live) > 1:
+            current[f"res:{r['resource']}"] = ("res", f"{r['resource']} is written by "
+                                               + " and ".join(label(s) for s in live) + ", latest write last")
+    for a in db.execute("SELECT a.*, s.short_id, s.name, s.state, s.status, s.kind, s.listed FROM asks a "
+                        "JOIN sessions s USING (session_id)").fetchall():
+        if a["listed"] and a["state"] != "working" and a["status"] != "busy":
+            digest = hashlib.sha1(a["text"].encode()).hexdigest()[:8]
+            current[f"ask:{a['short_id']}:{digest}"] = ("ask", f"{label(a)} waits on its user:\n{a['text']}")
+    for c in open_claims:
+        bead = beads.get(c["bead_id"])
+        if not bead or bead["status"] != "in_progress":
+            continue
+        worker = db.execute("SELECT 1 FROM dispatched WHERE short_id = ?", (c["short_id"],)).fetchone()
+        gone = not c["listed"] or c["state"] in ("failed", "stopped")
+        if gone or (worker and c["state"] == "done"):
+            why = "is gone" if gone else "ended its turn"
+            current[f"orphan:{c['bead_id']}:{c['short_id']}"] = (
+                "orphan", f"{c['bead_id']} is still in progress, and its session {label(c)} {why}")
+    for d in db.execute("SELECT * FROM dispatched").fetchall():
+        if beads.get(d["bead_id"], {}).get("status") == "closed":
+            current[f"done:{d['bead_id']}"] = ("done", f"{d['bead_id']} is closed by worker {d['short_id']}. "
+                                               f"Read its close reason with `bd show {d['bead_id']}`.")
+    for key, (kind, detail) in current.items():
+        db.execute("INSERT INTO events VALUES (?,?,?,?,NULL) ON CONFLICT(key) DO UPDATE SET detail = excluded.detail",
+                   (key, kind, detail, now))
+    # An event whose condition has cleared is removed, so that the same overlap reports again if it comes back.
+    for e in db.execute("SELECT key FROM events").fetchall():
+        if e["key"] not in current:
+            db.execute("DELETE FROM events WHERE key = ?", (e["key"],))
+    db.commit()
+
+
+def refresh_live(db) -> dict[str, dict]:
+    """Refresh from the real session list, tracker and pull requests, and return the beads by id."""
+    now = time.time()
+    bm.default_beads_dir()
+    beads = {b["id"]: b for b in bm.export_beads()}
+    refresh(db, bm.list_sessions(True), beads, fetch_prs(db, now), now)
+    return beads
+
+
+def live_workers(db) -> list:
+    return [s for s in db.execute("SELECT * FROM sessions WHERE listed = 1").fetchall()
+            if is_live(s) and role_of(db, s) == "worker"]
+
+
+def render(db, beads: dict[str, dict], now: float) -> str:
+    """The registry as the overseer reads it: one row per listed session, then what needs handling."""
+    prs = fetch_prs(db, now)
+    sessions = db.execute("SELECT * FROM sessions WHERE listed = 1 ORDER BY started_at").fetchall()
+    stamp = datetime.datetime.fromtimestamp(now, datetime.UTC).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [f"overseer registry at {stamp}: {len(sessions)} sessions, {sum(is_live(s) for s in sessions)} live, "
+             f"workers {len(live_workers(db))}/{MAX_WORKERS}", "",
+             f"{'SESSION':<9} {'STATE':<8} {'ROLE':<8} BEADS (phase) | SHARED TARGETS | NAME"]
+    for s in sessions:
+        held = db.execute("SELECT bead_id FROM claims WHERE session_id = ? AND released_at IS NULL ORDER BY claimed_at",
+                          (s["session_id"],)).fetchall()
+        claims = ", ".join(f"{c['bead_id']} ({phase_of(c['bead_id'], beads.get(c['bead_id']), prs)})" for c in held)
+        targets = ", ".join(r["resource"] for r in db.execute(
+            "SELECT resource FROM resources WHERE session_id = ? AND last_at >= ?",
+            (s["session_id"], now - RESOURCE_WINDOW_S)))
+        state = s["state"] or s["status"] or s["kind"] or "?"
+        lines.append(f"{s['short_id']:<9} {state:<8} {role_of(db, s) or '-':<8} {claims or 'no bead'} | "
+                     f"{targets or '-'} | {(s['name'] or '')[:60]}")
+    events = db.execute("SELECT * FROM events ORDER BY handled_at IS NOT NULL, first_at").fetchall()
+    for title, wanted in (("NEEDS HANDLING", False), ("HANDLED, STILL TRUE", True)):
+        chosen = [e for e in events if (e["handled_at"] is not None) == wanted]
+        if chosen:
+            lines += ["", title] + [f"[{e['key']}] {e['detail']}" for e in chosen]
+    decisions = db.execute("SELECT * FROM decisions WHERE resolved_at IS NULL ORDER BY id").fetchall()
+    if decisions:
+        lines += ["", "OPEN DECISIONS"] + [f"#{d['id']} {d['subject']}: {d['detail']}" for d in decisions]
+    return "\n".join(lines)
+
+
+# ---------- commands ----------
+
+def cmd_status(_args) -> int:
+    db = connect()
+    print(render(db, refresh_live(db), time.time()))
+    return 0
+
+
+def cmd_refresh(_args) -> int:
+    refresh_live(connect())
+    return 0
+
+
+def cmd_watch(args) -> int:
+    """Block until an unhandled event exists, the machine has no other live session, or the time limit passes."""
+    db, started, idle_since = connect(), time.time(), None
+    while True:
+        beads, now = refresh_live(db), time.time()
+        if db.execute("SELECT 1 FROM events WHERE handled_at IS NULL").fetchone():
+            print("wake: events need handling\n\n" + render(db, beads, now))
+            return 0
+        others = [s for s in db.execute("SELECT * FROM sessions WHERE listed = 1").fetchall()
+                  if is_live(s) and role_of(db, s) != "overseer"]
+        idle_since = None if others else (idle_since or now)
+        if idle_since and now - idle_since >= args.idle_minutes * 60:
+            print(f"idle: no other live session for {args.idle_minutes} minutes and no open event. End the watch loop.")
+            return 0
+        if now - started >= args.max_minutes * 60:
+            print(f"tick: nothing changed in {args.max_minutes} minutes. Start the watch again.")
+            return 0
+        time.sleep(args.interval)
+
+
+def cmd_ack(args) -> int:
+    db, now = connect(), time.time()
+    for key in args.keys:
+        done = db.execute("UPDATE events SET handled_at = ? WHERE key = ? AND handled_at IS NULL", (now, key)).rowcount
+        if done and key.startswith("done:"):
+            # A finished worker's bead needs no further watching, so its event leaves the list at the next refresh.
+            db.execute("DELETE FROM dispatched WHERE bead_id = ?", (key.split(":", 1)[1],))
+        print(f"{'handled' if done else 'no open event'}: {key}")
+    db.commit()
+    return 0
+
+
+def cmd_decide(args) -> int:
+    db = connect()
+    cur = db.execute("INSERT INTO decisions (at, subject, detail) VALUES (?,?,?)", (time.time(), args.subject, args.detail))
+    db.commit()
+    print(f"decision #{cur.lastrowid} recorded")
+    return 0
+
+
+def cmd_decisions(args) -> int:
+    where = "" if args.all else "WHERE resolved_at IS NULL"
+    for d in connect().execute(f"SELECT * FROM decisions {where} ORDER BY id"):
+        at = datetime.datetime.fromtimestamp(d["at"], datetime.UTC).strftime("%Y-%m-%d %H:%M")
+        print(f"#{d['id']} {at} {'resolved' if d['resolved_at'] else 'open'} {d['subject']}: {d['detail']}")
+    return 0
+
+
+def cmd_resolve(args) -> int:
+    db = connect()
+    done = db.execute("UPDATE decisions SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL",
+                      (time.time(), args.id)).rowcount
+    db.commit()
+    print(f"decision #{args.id} {'resolved' if done else 'was not open'}")
+    return 0
+
+
+def dispatch_refusal(db, bead_id: str, beads: dict[str, dict]) -> str:
+    """Why the overseer must not start a worker on this bead now, or "" when it may."""
+    if bead_id not in beads:
+        return f"{bead_id} is not a bead in this tracker."
+    refusal = bm.start_refusal(bm.enrich(list(beads.values()))[bead_id])
+    if refusal:
+        return refusal
+    held = holders(db, bead_id)
+    if held:
+        return f"{bead_id} is already held by {', '.join(label(s) for s in held)}."
+    if len(live_workers(db)) >= MAX_WORKERS:
+        return f"{MAX_WORKERS} workers are live, which is the cap. Wait for one to finish."
+    return ""
+
+
+def cmd_dispatch(args) -> int:
+    db = connect()
+    beads = refresh_live(db)
+    refusal = dispatch_refusal(db, args.bead, beads)
+    if refusal:
+        print(f"refused: {refusal}", file=sys.stderr)
+        return 1
+    bead = bm.enrich(list(beads.values()))[args.bead]
+    started = bm.launch_session(args.bead, args.ask or bm.start_ask(bead), bead["mode"], model=WORKER_MODEL)
+    db.execute("INSERT OR REPLACE INTO dispatched VALUES (?,?,?)", (started["session"], args.bead, time.time()))
+    db.commit()
+    print(f"dispatched {args.bead} to worker {started['session']} on {WORKER_MODEL}")
+    return 0
+
+
+def overseer_sessions() -> list[dict]:
+    return [s for s in bm.list_sessions(False) if s.get("name") == OVERSEER_NAME and s.get("state") in LIVE_STATES]
+
+
+def cmd_start(args) -> int:
+    running = overseer_sessions()
+    if running:
+        print(f"The overseer is already running as {running[0]['id']}. Attach with: claude attach {running[0]['id']}")
+        return 0
+    if args.epic and not bm.BEAD_ID.match(args.epic):
+        print(f"not a bead id: {args.epic}", file=sys.stderr)
+        return 1
+    task = (f"Dispatch the ready beads of epic {args.epic}, then watch every session." if args.epic
+            else "Watch every session. Dispatch nothing unless you are asked to.")
+    out = subprocess.run(["claude", "--bg", "--agent", OVERSEER_NAME, "--name", OVERSEER_NAME,
+                          "--autocompact", AUTOCOMPACT_TOKENS, task], cwd=bm.SESSION_CWD, env=bm.child_env(),
+                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True)
+    m = bm.BACKGROUNDED.search(out.stdout)
+    print(f"overseer started as {m.group(1)}" if m else out.stdout + out.stderr)
+    return 0 if m else 1
+
+
+def cmd_stop(_args) -> int:
+    running = overseer_sessions()
+    for s in running:
+        subprocess.run(["claude", "stop", s["id"]], env=bm.child_env(), stdin=subprocess.DEVNULL, check=False)
+    # Stopping a session leaves its background watch running, so the watch is ended here by its command line.
+    subprocess.run(["pkill", "-f", "overseer watch"], stdin=subprocess.DEVNULL, check=False)
+    print(f"stopped {len(running)} overseer session(s). The registry keeps its state.")
+    return 0
+
+
+def hook_entries() -> dict[str, dict]:
+    hook = {"type": "command", "command": HOOK_COMMAND, "timeout": 10}
+    return {"PostToolUse": {"matcher": HOOK_MATCHER, "hooks": [hook]}, "Stop": {"hooks": [hook]}}
+
+
+def edit_settings(settings: dict, install: bool) -> bool:
+    """Add or remove the overseer's two hook entries in a settings dict, and say whether anything changed."""
+    changed, hooks = False, settings.setdefault("hooks", {})
+    for event, entry in hook_entries().items():
+        entries = hooks.setdefault(event, [])
+        mine = [e for e in entries if any(h.get("command") == HOOK_COMMAND for h in e.get("hooks", []))]
+        if install and not mine:
+            entries.append(entry)
+            changed = True
+        elif not install and mine:
+            hooks[event] = [e for e in entries if e not in mine]
+            changed = True
+        if not hooks[event]:
+            del hooks[event]
+    return changed
+
+
+def cmd_install_hook(args) -> int:
+    install = args.command == "install-hook"
+    with open(bm.SETTINGS) as f:
+        settings = json.load(f)
+    if not edit_settings(settings, install):
+        print("The settings already " + ("hold the overseer hooks." if install else "hold no overseer hook."))
+        return 0
+    backup = f"{bm.SETTINGS}.bak.overseer-{time.strftime('%Y%m%d-%H%M%S')}"
+    shutil.copy2(bm.SETTINGS, backup)
+    tmp = bm.SETTINGS + ".overseer-tmp"
+    with open(tmp, "w") as f:
+        json.dump(settings, f, indent=2)
+        f.write("\n")
+    os.chmod(tmp, os.stat(bm.SETTINGS).st_mode & 0o777)
+    os.replace(tmp, bm.SETTINGS)
+    print(f"{'Added' if install else 'Removed'} the overseer hooks in {bm.SETTINGS}. Backup: {backup}")
+    return 0
+
+
+# ---------- the overseer agent's shell guard ----------
+
+def guard_refusal(command: str) -> str:
+    """Why the overseer agent may not run this shell command, or "" when every part of it is on the list."""
+    if "$(" in command or "`" in command:
+        return "command substitution is not allowed"
+    # A newline separates commands as a semicolon does, and shlex would read it as plain white space.
+    stripped = re.sub(r"\s2>(?:&1|/dev/null)", " ", command).replace("\n", " ; ")
+    try:
+        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError as e:
+        return f"the command does not parse: {e}"
+    segments, current = [], []
+    for t in tokens:
+        if t and set(t) <= set(";&|()"):
+            segments.append(current)
+            current = []
+        elif t and set(t) <= set("<>&"):
+            return "redirection is not allowed"
+        else:
+            current.append(t)
+    segments.append(current)
+    for argv in (s for s in segments if s):
+        name, rest = os.path.basename(argv[0]), argv[1:]
+        if name == "git" and rest[:1] == ["-C"]:
+            rest = rest[2:]  # `git -C <dir> log` names its directory before its subcommand
+        sub = next((a for a in rest if not a.startswith("-")), "")
+        if name not in GUARD_ALLOWED:
+            return f"`{name}` is not on the overseer's command list"
+        if name == "bd" and (GUARD_BD_REFUSED & set(rest) or GUARD_BD_FLAGS & {a.split("=")[0] for a in rest}):
+            return "the overseer may not claim, unclaim, close or reassign a bead"
+        if name == "claude" and sub not in GUARD_CLAUDE:
+            return "the overseer starts sessions with `overseer dispatch`, and may not stop or remove one"
+        if name == "git" and sub not in GUARD_GIT:
+            return f"`git {sub}` is not a read-only git command on the overseer's list"
+        if name == "gh" and tuple(a for a in rest if not a.startswith("-"))[:2] not in GUARD_GH:
+            return "only read-only `gh pr` and `gh run` commands are on the overseer's list"
+        if name == "overseer" and sub not in GUARD_OVERSEER:
+            return f"`overseer {sub}` is for the user to run"
+    return ""
+
+
+def cmd_guard(_args) -> int:
+    """PreToolUse hook for the overseer agent: exit 2 with the reason refuses the call, as the hook contract says."""
+    try:
+        payload = json.load(sys.stdin)
+    except ValueError:
+        return 0
+    if payload.get("tool_name") != "Bash":
+        return 0
+    refusal = guard_refusal((payload.get("tool_input") or {}).get("command") or "")
+    if refusal:
+        print(f"Refused: {refusal}. The overseer coordinates and writes no code.", file=sys.stderr)
+        return 2
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="overseer", description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="command", required=True)
+    for name, fn in (("status", cmd_status), ("refresh", cmd_refresh), ("hook", cmd_hook), ("guard", cmd_guard),
+                     ("stop", cmd_stop), ("install-hook", cmd_install_hook), ("uninstall-hook", cmd_install_hook)):
+        sub.add_parser(name).set_defaults(fn=fn)
+    p = sub.add_parser("watch")
+    p.add_argument("--interval", type=int, default=120, help="seconds between refreshes")
+    p.add_argument("--idle-minutes", type=int, default=30, help="exit after this long with no other live session")
+    p.add_argument("--max-minutes", type=int, default=240, help="exit after this long with nothing to report")
+    p.set_defaults(fn=cmd_watch)
+    p = sub.add_parser("ack")
+    p.add_argument("keys", nargs="+")
+    p.set_defaults(fn=cmd_ack)
+    p = sub.add_parser("decide")
+    p.add_argument("subject")
+    p.add_argument("detail")
+    p.set_defaults(fn=cmd_decide)
+    p = sub.add_parser("decisions")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(fn=cmd_decisions)
+    p = sub.add_parser("resolve")
+    p.add_argument("id", type=int)
+    p.set_defaults(fn=cmd_resolve)
+    p = sub.add_parser("dispatch")
+    p.add_argument("bead")
+    p.add_argument("ask", nargs="?")
+    p.set_defaults(fn=cmd_dispatch)
+    p = sub.add_parser("start")
+    p.add_argument("epic", nargs="?")
+    p.set_defaults(fn=cmd_start)
+    args = ap.parse_args(argv)
+    return args.fn(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
