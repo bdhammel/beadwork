@@ -59,30 +59,30 @@ def blocked_by(of: str) -> dict:
 
 
 ROWS = [
-    bead("ent-aaa", issue_type="epic", title="Alpha epic", labels=["area:alpha"], acceptance_criteria="the goal holds"),
-    bead("ent-aaa.1", status="in_progress", priority=0, labels=["area:alpha"], dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.2", priority=1, labels=["area:alpha", "needs:ben"], dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.3", status="in_progress", labels=["area:alpha"], dependencies=[child("ent-aaa")],
+    bead("ent-aaa", issue_type="epic", title="Alpha epic", labels=["initiative:alpha"], acceptance_criteria="the goal holds"),
+    bead("ent-aaa.1", status="in_progress", priority=0, labels=["initiative:alpha"], dependencies=[child("ent-aaa")]),
+    bead("ent-aaa.2", priority=1, labels=["initiative:alpha", "needs:ben"], dependencies=[child("ent-aaa")]),
+    bead("ent-aaa.3", status="in_progress", labels=["initiative:alpha"], dependencies=[child("ent-aaa")],
          notes="2026-11-03: Needs from Ben:\n- pick an export size"),
-    bead("ent-aaa.4", priority=0, labels=["area:alpha"], dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.5", status="closed", closed_at="2026-11-04T00:00:00Z", labels=["area:alpha"],
+    bead("ent-aaa.4", priority=0, labels=["initiative:alpha"], dependencies=[child("ent-aaa")]),
+    bead("ent-aaa.5", status="closed", closed_at="2026-11-04T00:00:00Z", labels=["initiative:alpha"],
          close_reason="Done 3.\nFollow-ups:\n- ent-aaa.4 load test at full size\n- a doc for the export\n"
                       "Needs from Ben:\n- ship A or B", dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.6", status="closed", closed_at="2026-11-04T00:00:00Z", labels=["area:alpha", "reviewed"],
+    bead("ent-aaa.6", status="closed", closed_at="2026-11-04T00:00:00Z", labels=["initiative:alpha", "reviewed"],
          close_reason="Done 4.", dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.7", labels=["area:alpha", "kind:decision"], dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.8", labels=["area:alpha", "kind:decision"], dependencies=[child("ent-aaa"), blocked_by("ent-aaa.4")]),
-    bead("ent-aaa.9", priority=0, labels=["area:alpha", "needs:ben", "ben:plan", "kind:experiment"], description=SKIPPED,
+    bead("ent-aaa.7", labels=["initiative:alpha", "kind:decision"], dependencies=[child("ent-aaa")]),
+    bead("ent-aaa.8", labels=["initiative:alpha", "kind:decision"], dependencies=[child("ent-aaa"), blocked_by("ent-aaa.4")]),
+    bead("ent-aaa.9", priority=0, labels=["initiative:alpha", "needs:ben", "ben:plan", "kind:experiment"], description=SKIPPED,
          acceptance_criteria="- three export sizes timed\n- [x] p95 per size\n- one size run twice",
          notes="2026-11-05: Plan written; Ben picks the sizes.\n2026-11-06: If skipped written, P0 (was P2).",
          dependencies=[child("ent-aaa"), blocked_by("ent-aaa.1")]),
-    bead("ent-aaa.11", status="deferred", labels=["area:alpha", "kind:decision", "needs:ben"],
+    bead("ent-aaa.11", status="deferred", labels=["initiative:alpha", "kind:decision", "needs:ben"],
          dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.10", issue_type="epic", title="Nested epic", labels=["area:alpha"], dependencies=[child("ent-aaa")]),
-    bead("ent-aaa.10.1", status="in_progress", labels=["area:alpha"], dependencies=[child("ent-aaa.10")]),
-    bead("ent-bbb", issue_type="epic", status="in_progress", title="Epic with no area"),
+    bead("ent-aaa.10", issue_type="epic", title="Nested epic", labels=["initiative:alpha"], dependencies=[child("ent-aaa")]),
+    bead("ent-aaa.10.1", status="in_progress", labels=["initiative:alpha"], dependencies=[child("ent-aaa.10")]),
+    bead("ent-bbb", issue_type="epic", status="in_progress", title="Epic with no initiative"),
     bead("ent-bbb.1", status="in_progress", dependencies=[child("ent-bbb")]),
-    bead("ent-ccc", status="in_progress", labels=["area:alpha"]),
+    bead("ent-ccc", status="in_progress", labels=["initiative:alpha"]),
 ]
 OPEN = {"ent-aaa.1", "ent-aaa.2", "ent-aaa.3", "ent-aaa.4", "ent-aaa.7", "ent-aaa.8", "ent-aaa.9", "ent-aaa.10.1",
         "ent-bbb.1", "ent-ccc"}
@@ -145,8 +145,8 @@ async def check_lists(rows, sessions, expected: tuple[set, set] | None, label: s
         nodes = bead_nodes(app)
         check(set(nodes) == opened, f"{label}: the board opens on all {len(opened)} open beads, no deferred, closed or epic row")
         grouped = all(n.parent.data[1] == bm.epic_of(beads, i)
-                      and n.parent.parent.data[1] == (bm.area_of(beads, i) or tui.NO_AREA) for i, n in nodes.items())
-        check(grouped, f"{label}: every bead sits under its top epic, under that epic's area")
+                      and n.parent.parent.data[1] == (bm.initiative_of(beads, i) or tui.NO_INITIATIVE) for i, n in nodes.items())
+        check(grouped, f"{label}: every bead sits under its top epic, under that epic's initiative")
         rule = {i for i in opened if bm.needs_ben_now(beads[i])}
         asks = {i for i in beads_only if beads[i]["status"] == "closed" and beads[i]["awaiting"] and beads[i]["needsYou"]}
         if expected is not None:
@@ -181,8 +181,8 @@ async def check_synthetic() -> None:
     async with app.run_test(size=(200, 60)) as pilot:
         await settle(app, pilot)
         tree = app.query_one(tui.BeadTree)
-        areas = [n.data[1] for n in tree.root.children]
-        check(areas == ["alpha", tui.NO_AREA], f"areas run busiest first, no area last: {areas}")
+        initiatives = [n.data[1] for n in tree.root.children]
+        check(initiatives == ["alpha", tui.NO_INITIATIVE], f"initiatives run busiest first, no initiative last: {initiatives}")
         nodes = bead_nodes(app)
         check(nodes["ent-aaa.1"].label.plain.startswith("●"), "a bead with a working session shows the live mark")
         check(not nodes["ent-aaa.2"].label.plain.startswith("●"), "a bead without a session shows no live mark")
@@ -357,13 +357,13 @@ async def check_label_picker() -> None:
             options = app.screen.query_one("#label-menu").options
             return [(o.id, " ".join(str(o.prompt).split())) for o in options]
 
-        app.expanded = set()  # every area folded, so a pick must open the areas its beads sit in
+        app.expanded = set()  # every initiative folded, so a pick must open the initiatives its beads sit in
         app.rebuild()
         await pilot.press("L")
         await pilot.pause()
         check(isinstance(app.screen, tui.LabelScreen) and [i for i, _ in menu()] ==
-              ["ben:plan", "kind:decision", "kind:experiment", "needs:ben", "area:alpha"],
-              f"Shift-L lists the open list's labels, run-label families first and area last: {menu()}")
+              ["ben:plan", "kind:decision", "kind:experiment", "needs:ben", "initiative:alpha"],
+              f"Shift-L lists the open list's labels, run-label families first and initiative last: {menu()}")
         await pilot.press(*"dec")
         await pilot.pause()
         check(menu() == [("kind:decision", "2 kind:decision")], f"typing narrows the menu to matching labels: {menu()}")
@@ -373,7 +373,7 @@ async def check_label_picker() -> None:
         shown = {b for b, n in nodes.items() if all(p.is_expanded for p in app.ancestors(n))}
         check(not isinstance(app.screen, tui.LabelScreen) and set(nodes) == shown == {"ent-aaa.7", "ent-aaa.8"}
               and "Open 10 › kind:decision 2" in app.title_text.plain and "L kind:decision" in app.keys_text.plain,
-              f"Enter keeps the two beads with the label, open in a folded area, as a step in the title: {app.title_text.plain!r}")
+              f"Enter keeps the two beads with the label, open in a folded initiative, as a step in the title: {app.title_text.plain!r}")
         await pilot.press("L")
         await settle(app, pilot)
         check(set(bead_nodes(app)) == OPEN and "kind:decision" not in app.title_text.plain,
@@ -631,7 +631,7 @@ async def check_refresh() -> None:
     async with app.run_test(size=(120, 18)) as pilot:
         await settle(app, pilot)
         tree, detail = app.query_one(tui.BeadTree), app.query_one("#detail")
-        # The last bead under the open area, so the tree has scrolled to show it.
+        # The last bead under the open initiative, so the tree has scrolled to show it.
         last = [n for n in app.walk(tree.root) if n.data and n.data[0] == "bead" and all(p.is_expanded for p in app.ancestors(n))][-1]
         tree.move_cursor(last)
         await pilot.pause()
@@ -739,7 +739,7 @@ async def check_empty_start() -> None:
 
     A fake subprocess.run records the bd and claude commands, so no session starts.
     """
-    rows = copy.deepcopy(ROWS) + [bead("ent-aaa.12", status="deferred", labels=["area:alpha"], dependencies=[child("ent-aaa")])]
+    rows = copy.deepcopy(ROWS) + [bead("ent-aaa.12", status="deferred", labels=["initiative:alpha"], dependencies=[child("ent-aaa")])]
     extra = {"ent-aaa.1": ["ben:none", "mode:low"], "ent-aaa.2": ["ben:pair"], "ent-aaa.4": ["ben:review", "mode:ultracode"]}
     for r in rows:
         r["labels"] = r["labels"] + extra.get(r["id"], [])

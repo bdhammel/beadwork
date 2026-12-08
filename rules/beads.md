@@ -324,8 +324,9 @@ progress, and a session resumes a thread from the epic instead of from chat hist
 - **One epic per thread.** A thread is work with an end that spans sessions. Before you
   create an epic, run `bd search "<keywords>"` and continue an existing thread if one matches.
 - **Labels go on the epic,** because children inherit them at creation: `repo:<name>` when
-  the thread lives in one repo, and `area:<slug>` for the long-running area. Run
-  `bd label list-all` and reuse an existing area label before you coin one.
+  the thread lives in one repo, and `initiative:<slug>` for the initiative it belongs to. An
+  initiative is a collection of epics, as in Jira, and the board groups the epics under it. Run
+  `bd label list-all` and reuse an existing initiative label before you coin one.
 - **The epic's title names the thread in about 45 characters,** such as "CSV export without
   stalls", because the board gives an epic row 18 fewer columns than a bead row. The intention
   goes in the summary, never in the title.
@@ -349,13 +350,13 @@ progress, and a session resumes a thread from the epic instead of from chat hist
 - **Memories point at the epic.** A project memory names the epic id and leaves the status in
   the bead, so that the two never disagree.
 
-A follow-up that belongs to no thread is a standalone bead with an `area` label. When your
+A follow-up that belongs to no thread is a standalone bead with an `initiative:` label. When your
 own work crosses a split boundary, make it an epic with one child per session-sized piece,
 so that `bd ready --parent <epic>` shows the next piece. Write each child's description for
 the session that will start it, because by then the context that filed it is gone.
 
 ```bash
-epic=$(bd create "CSV export without stalls" -t epic -p 1 -l repo:<repo>,area:export \
+epic=$(bd create "CSV export without stalls" -t epic -p 1 -l repo:<repo>,initiative:export \
      --acceptance "users can export a full report while other requests keep working (customer ticket 412)" --silent)
 a=$(bd create "Move export_csv off the event loop" --parent "$epic" -p 0 \
      -l kind:feature,ben:none --acceptance "make test exits 0 and the PR is merged" --silent)

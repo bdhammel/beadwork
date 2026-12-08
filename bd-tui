@@ -6,7 +6,7 @@
 """Show what Claude is working on and where Ben is needed, as a bead tree in the terminal.
 
 The board runs in one tmux pane beside `claude agents`. Its tree opens on every open bead,
-grouped by area and then by epic, with the busiest area unfolded. o, d and c pick the list of
+grouped by initiative and then by epic, with the busiest initiative unfolded. o, d and c pick the list of
 open, deferred or closed beads. n, v, p, Shift-L (one label, picked from a menu) and / each
 narrow that list, and the title shows every step with the number of beads left, such as
 Open 127 › now 42 › P0 18. The detail pane below
@@ -93,7 +93,7 @@ CHANGE_WORDS = {"new": "new bead", "status": "status", "priority": "priority", "
                 "acceptance_criteria": "acceptance", "dependencies": "dependencies", "comments": "comment",
                 "comment_count": "comment", "defer_until": "defer date", "due_at": "due date", "owner": "owner"}
 STATUS_WORD = {"prog": "working", "ready": "ready", "blocked": "blocked", "deferred": "deferred", "closed": "closed"}
-NO_AREA = "no area"
+NO_INITIATIVE = "no initiative"
 NOTE_LINES, NOTE_CHARS = 10, 700  # the Latest note stops at whichever comes first; Enter shows the rest
 SESSION_POLL_S = 30
 REFRESH_S = 60  # how often the board rereads the beads; `bd export` takes about 0.7 s for 350 beads
@@ -660,8 +660,8 @@ class BeadBoard(App):
         self.label_on = ""  # the label that Shift-L narrows the list to, or "" when that filter is off
         self.thread_view = False
         self.query_text = ""
-        self.expanded: set[str] | None = None  # None until the first tree, which opens the first area
-        self.open_busiest = False  # set by o, d and c, so a new list whose areas are all folded opens one
+        self.expanded: set[str] | None = None  # None until the first tree, which opens the first initiative
+        self.open_busiest = False  # set by o, d and c, so a new list whose initiatives are all folded opens one
         self.title_text = Text("")  # the title and the key strip, kept for the headless test
         self.keys_text = Text("")
         self.read_at = 0.0
@@ -820,18 +820,18 @@ class BeadBoard(App):
         return self.funnel()[-1][1]
 
     def groups(self) -> list[tuple[str, list[tuple[str | None, list[str]]]]]:
-        """The shown beads as [(area, [(epic id or None, [bead ids])])], busiest area and epic first."""
+        """The shown beads as [(initiative, [(epic id or None, [bead ids])])], busiest initiative and epic first."""
         tree: dict[str, dict[str | None, list[str]]] = {}
         for bid in self.shown():
-            area = bm.area_of(self.beads, bid) or NO_AREA
-            tree.setdefault(area, {}).setdefault(bm.epic_of(self.beads, bid), []).append(bid)
+            initiative = bm.initiative_of(self.beads, bid) or NO_INITIATIVE
+            tree.setdefault(initiative, {}).setdefault(bm.epic_of(self.beads, bid), []).append(bid)
         heat = lambda ids: -sum(self.is_working(i) + self.needs_you(i) for i in ids)
         bead_key = lambda i: (not self.is_working(i), not self.needs_you(i), bm.RANK[self.beads[i]["bucket"]], bm.id_key(i))
         out = []
-        for area, epics in tree.items():
+        for initiative, epics in tree.items():
             ordered = sorted(epics.items(), key=lambda e: (e[0] is None, heat(e[1]), bm.id_key(e[0] or "")))
-            out.append((area, [(e, sorted(ids, key=bead_key)) for e, ids in ordered]))
-        return sorted(out, key=lambda a: (a[0] == NO_AREA, heat([i for _, ids in a[1] for i in ids]), a[0]))
+            out.append((initiative, [(e, sorted(ids, key=bead_key)) for e, ids in ordered]))
+        return sorted(out, key=lambda g: (g[0] == NO_INITIATIVE, heat([i for _, ids in g[1] for i in ids]), g[0]))
 
     def is_working(self, bid: str) -> bool:
         return self.beads[bid]["status"] == "in_progress"
@@ -850,8 +850,8 @@ class BeadBoard(App):
             out.append(f"  ?{y}", style=NEEDS_STYLE)
         return out
 
-    def area_label(self, area: str, ids: list[str]) -> Text:
-        return Text.assemble((area, HEAD), self.counts(ids))
+    def initiative_label(self, initiative: str, ids: list[str]) -> Text:
+        return Text.assemble((initiative, HEAD), self.counts(ids))
 
     def epic_label(self, epic: str | None, ids: list[str], width: int) -> Text:
         if epic is None:
@@ -912,25 +912,26 @@ class BeadBoard(App):
         pane = tree.size.width or self.size.width
         bead_w, epic_w = max(12, min(100, pane - 22)), max(12, min(90, pane - 40))
         groups = self.groups()
-        # The first tree, and a list from o, d or c whose areas are all folded, open the busiest area and its epics.
-        if groups and (self.expanded is None or (self.open_busiest and not any(f"a:{a}" in self.expanded for a, _ in groups))):
-            area = groups[0][0]
-            self.expanded = (self.expanded or set()) | {f"a:{area}"} | {f"e:{area}/{e}" for e, _ in groups[0][1]}
+        # The first tree, and a list from o, d or c whose initiatives are all folded, open the busiest initiative and its
+        # epics.
+        if groups and (self.expanded is None or (self.open_busiest and not any(f"i:{g}" in self.expanded for g, _ in groups))):
+            first = groups[0][0]
+            self.expanded = (self.expanded or set()) | {f"i:{first}"} | {f"e:{first}/{e}" for e, _ in groups[0][1]}
         self.open_busiest = False
-        # A search or a label opens every area and epic, so that each bead it finds shows.
+        # A search or a label opens every initiative and epic, so that each bead it finds shows.
         searching = bool(self.query_text or self.label_on)
         self.rebuilding = True
         tree.clear()
         target: TreeNode | None = None
         leaves: dict[str, TreeNode] = {}
         self.row_labels = {}
-        for area, epics in groups:
+        for initiative, epics in groups:
             all_ids = [i for _, ids in epics for i in ids]
-            an = tree.root.add(self.area_label(area, all_ids), data=("area", area),
-                               expand=searching or f"a:{area}" in (self.expanded or set()))
+            top = tree.root.add(self.initiative_label(initiative, all_ids), data=("initiative", initiative),
+                                expand=searching or f"i:{initiative}" in (self.expanded or set()))
             for epic, ids in epics:
-                en = an.add(self.epic_label(epic, ids, epic_w), data=("epic", epic, area),
-                            expand=searching or f"e:{area}/{epic}" in (self.expanded or set()))
+                en = top.add(self.epic_label(epic, ids, epic_w), data=("epic", epic, initiative),
+                             expand=searching or f"e:{initiative}/{epic}" in (self.expanded or set()))
                 if keep == en.data:
                     target = en
                 if epic:
@@ -938,8 +939,8 @@ class BeadBoard(App):
                 for bid in ids:
                     leaves[bid] = en.add_leaf(self.bead_label(bid, epic, bead_w), data=("bead", bid))
                     self.row_labels[bid] = (leaves[bid], lambda b=bid, e=epic: self.bead_label(b, e, bead_w))
-            if keep and keep[0] == "area" and keep[1] == area:
-                target = an
+            if keep and keep[0] == "initiative" and keep[1] == initiative:
+                target = top
         if keep and keep[0] == "bead":
             target = leaves.get(keep[1])
             if target is None and keep[1] in seen:
@@ -956,7 +957,7 @@ class BeadBoard(App):
         # would report line -1 and the cursor would land on the first row. Reading last_line lays the rows out now.
         _ = tree.last_line
         if target is None:
-            # The first shown bead, so the detail opens on a bead rather than an area.
+            # The first shown bead, so the detail opens on a bead rather than an initiative.
             target = next((n for n in self.walk(tree.root) if n.data and n.data[0] == "bead"
                            and all(p.is_expanded for p in self.ancestors(n))), None)
         if target is not None and all(p.is_expanded for p in self.ancestors(target)):
@@ -986,7 +987,7 @@ class BeadBoard(App):
         if (getattr(self, "rebuilding", False) or self.query_text or self.label_on or not node.data
                 or self.expanded is None):
             return
-        key = f"a:{node.data[1]}" if node.data[0] == "area" else f"e:{node.data[2]}/{node.data[1]}"
+        key = f"i:{node.data[1]}" if node.data[0] == "initiative" else f"e:{node.data[2]}/{node.data[1]}"
         (self.expanded.add if expanded else self.expanded.discard)(key)
 
     def on_tree_node_highlighted(self, event: Tree.NodeHighlighted) -> None:
@@ -1025,14 +1026,14 @@ class BeadBoard(App):
         data = self.selected()
         if not data:
             self.detail = self.empty_text()
-        elif self.thread_view and data[0] != "area":
+        elif self.thread_view and data[0] != "initiative":
             self.detail = self.thread_text(data[1] if data[0] == "epic" else bm.epic_of(self.beads, data[1]))
         elif data[0] == "bead":
             self.detail = self.bead_text(data[1])
         elif data[0] == "epic":
             self.detail = self.epic_text(data[1]) if data[1] else Text("Beads without an epic.", style=MUTED)
         else:
-            self.detail = self.area_text(data[1])
+            self.detail = self.initiative_text(data[1])
         self.query_one("#body", Static).update(self.detail)
         # A rebuild that reselects the same row keeps the reading position; a new row starts at the top.
         if (data, self.thread_view) != self.detail_for:
@@ -1209,9 +1210,9 @@ class BeadBoard(App):
         parts.append(Text("g shows the thread's open beads in dependency order", style=MUTED))
         return Group(*parts)
 
-    def area_text(self, area: str) -> Text:
-        ids = [i for i in self.shown() if (bm.area_of(self.beads, i) or NO_AREA) == area]
-        return self.area_label(area, ids) + Text(f"\n{len(ids)} beads listed", style=MUTED)
+    def initiative_text(self, initiative: str) -> Text:
+        ids = [i for i in self.shown() if (bm.initiative_of(self.beads, i) or NO_INITIATIVE) == initiative]
+        return self.initiative_label(initiative, ids) + Text(f"\n{len(ids)} beads listed", style=MUTED)
 
     def thread_text(self, epic: str | None) -> RenderableType:
         if epic is None:
@@ -1360,9 +1361,9 @@ class BeadBoard(App):
         return data[1] if data and data[0] in ("bead", "epic") and data[1] else None
 
     def action_open_bead(self) -> None:
-        """Enter: the full `bd show` text, read-only in nvim; on an area, fold it."""
+        """Enter: the full `bd show` text, read-only in nvim; on an initiative, fold it."""
         data = self.selected()
-        if data and data[0] == "area":
+        if data and data[0] == "initiative":
             self.query_one(BeadTree).action_toggle_node()
             return
         bid = self.selected_id()

@@ -786,13 +786,14 @@ def descendants(beads: dict, bead_id: str) -> list[str]:
     return out
 
 
-def area_of(beads: dict, bead_id: str) -> str:
-    """A bead's area: its top epic's area: label, else its own, else ""."""
+def initiative_of(beads: dict, bead_id: str) -> str:
+    """A bead's initiative: its top epic's initiative: label, else its own, else ""."""
     epic = epic_of(beads, bead_id)
     for b in (beads[epic] if epic else None, beads[bead_id]):
-        area = next((l[5:] for l in (b or {}).get("labels") or [] if l.startswith("area:")), "")
-        if area:
-            return area
+        initiative = next((l.removeprefix("initiative:") for l in (b or {}).get("labels") or []
+                           if l.startswith("initiative:")), "")
+        if initiative:
+            return initiative
     return ""
 
 

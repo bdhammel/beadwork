@@ -148,7 +148,7 @@ with them.
 | Key | What it does |
 |---|---|
 | `j` `k`, Ctrl-n Ctrl-p | Move down and up the tree |
-| `h` `l` | Fold and unfold an area or epic |
+| `h` `l` | Fold and unfold an initiative or epic |
 | `o` `d` `c` | Show the open, the deferred or the closed beads, where the board opens on the open beads |
 | `n` | Narrow the list to beads in progress or needing you, which on the closed list are the results that still ask you a question |
 | `v` | Narrow the closed list to the results you have not marked reviewed |
@@ -168,7 +168,7 @@ The keys `n`, `v`, `p`, Shift-`L` and `/` only ever narrow the list, and pressin
 removes its filter. The title shows each step with the number of beads left, such as
 `Open 127 › now 42 › P0 18 › mode:ultracode 3`, so you can read the list as a funnel. The
 label menu counts each label over the list as it stands, so the number beside a label is the
-number of beads the tree lists after you pick it. A label or a search opens every area and epic,
+number of beads the tree lists after you pick it. A label or a search opens every initiative and epic,
 so each bead it finds shows. The key strip shows how many
 beads the tree would list after you press each list or filter key, and it highlights the keys
 that are on. The title's need-you count covers every list, so it also counts a closed result
@@ -221,7 +221,7 @@ line, or a `ben:` or `kind:` label.
 
 | Convention | What the board does with it |
 |---|---|
-| An `area:<name>` label on the epic | Groups the tree by area |
+| An `initiative:<name>` label on the epic | Groups the tree by initiative, a collection of epics |
 | A `needs:ben` label, a `Needs from Ben:` list in the newest dated note, or an open `kind:decision` bead | Marks the bead `?` and lists it |
 | The `ben:`, `mode:` and `kind:` labels | Shows them on one line under the bead's title, at the top of the detail pane, with `xhigh effort` when the bead has no `mode:` label and `one-shot` when the bead is one |
 | A `## Summary` section | Shows it in full under the run labels of a bead, and above the goal of an epic, with hard-wrapped lines joined so the pane wraps it to its width. A bead without one shows its `## Objective`, `## Goal` or first paragraph and says which |
