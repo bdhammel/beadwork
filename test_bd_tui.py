@@ -734,6 +734,17 @@ def check_session_effort() -> None:
           "a ben:none bead is a one-shot with no mode or mode:low, and a bead with no mode shows xhigh effort")
 
 
+def check_decided_lines() -> None:
+    """A Decided line records a settled decision, so the words of its reason never make it an ask for Ben."""
+    decided = "2026-11-07: Decided (Ben, chat): ship at 12k steps, because the 24k run needs GRC sign-off."
+    beads = bm.enrich([bead("ent-d.1", notes=decided),
+                       bead("ent-d.2", notes=decided + "\nThe export size awaits Ben."),
+                       bead("ent-d.3", status="closed", closed_at="2026-11-08T00:00:00Z",
+                            close_reason="Decided (Ben, 8 Nov): A ships, because it needs no spend approval.")])
+    check([beads[i]["needsYou"] for i in ("ent-d.1", "ent-d.2", "ent-d.3")] == [False, True, False],
+          "a Decided line in the newest note or a close reason is no ask, and an ask on another line still is")
+
+
 async def check_empty_start() -> None:
     """s with an empty line starts the bead at its mode's effort, and refuses where the rules forbid starting it.
 
@@ -913,6 +924,7 @@ async def check_reframe() -> None:
 
 async def main() -> int:
     check_session_effort()
+    check_decided_lines()
     await check_reframe()
     await check_empty_start()
     await check_synthetic()

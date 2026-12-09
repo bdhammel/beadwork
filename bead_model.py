@@ -41,6 +41,9 @@ E = r"(?![A-Za-z0-9_])"  # an ASCII-only \b after a word character
 # Beads written before the Needs from Ben convention ask in prose, so sentences that ask Ben count too.
 ASK_RE = re.compile(W + r"(open for ben|ben'?s (call|confirmation|decision|approval|review)|ben to (decide|confirm|approve|"
                     r"review|merge)|needs? (ben|[^.;]{0,20}approval|sign-?off)|awaits? ben|(spend|budget) approval)", re.I)
+# A line that records a settled decision (beads.md, "Record each decision with its reason"). Its reason may say
+# "needs sign-off" or "Ben's approval", so the prose check skips the line instead of listing it as an open ask.
+DECIDED_RE = re.compile(r"^\s*\**\s*(?:[0-9]{4}-[0-9]{2}-[0-9]{2}\s*:?\s*)?\**\s*Decided" + E)
 SUMMARY_DETAIL = re.compile(r"`|--[a-z]|" + W + r"[0-9a-f]{7,40}" + E + r"|[A-Za-z0-9_]/[A-Za-z0-9_.-]+\.[A-Za-z0-9_]{1,5}" + E)
 # The `bead` skill's if_skipped.py appends this note to every bead it writes, so it says nothing about progress.
 BOOKKEEPING = re.compile(r"^[:\s*]*If skipped written\b")
@@ -617,7 +620,8 @@ def asks_of(b: dict, known: set) -> list[dict]:
         return listed
     prose = []
     for t in texts:
-        for s in re.split(r"(?<=[.;])\s+|\n", t or ""):
+        lines = [line for line in (t or "").split("\n") if not DECIDED_RE.match(line)]
+        for s in re.split(r"(?<=[.;])\s+|\n", "\n".join(lines)):
             if ASK_RE.search(s):
                 text = re.sub(r"^[:\s*-]+", "", DATE_RE.sub("", s, count=1), count=1).strip()
                 prose.append({"text": text, "ids": [], "prose": True})

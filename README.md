@@ -223,6 +223,7 @@ line, or a `ben:` or `kind:` label.
 |---|---|
 | An `initiative:<name>` label on the epic | Groups the tree by initiative, a collection of epics |
 | A `needs:ben` label, a `Needs from Ben:` list in the newest dated note, or an open `kind:decision` bead | Marks the bead `?` and lists it |
+| A line that starts with `Decided` in a note or a close reason | Never counts as a question for Ben, even when its reason says "needs sign-off", so a question for Ben goes on a line of its own |
 | The `ben:`, `mode:` and `kind:` labels | Shows them on one line under the bead's title, at the top of the detail pane, with `xhigh effort` when the bead has no `mode:` label and `one-shot` when the bead is one |
 | A `## Summary` section | Shows it in full under the run labels of a bead, and above the goal of an epic, with hard-wrapped lines joined so the pane wraps it to its width. A bead without one shows its `## Objective`, `## Goal` or first paragraph and says which |
 | A `## If skipped` section with `Goal date:`, `Goal result:`, `Worst case:` and `Priority:` lines | Shows the section after the summary and any question for Ben |
@@ -243,7 +244,7 @@ Run the checks from the repo directory. Expected: `all checks passed` and exit c
 ```bash
 cd ~/dev/beadwork
 ./test_overseer.py        # 18 checks of the registry, the hooks and the shell guard, on synthetic sessions
-./test_bd_tui.py          # 81 checks on a synthetic export, with a fake bd for the status menu
+./test_bd_tui.py          # 89 checks on a synthetic export, with a fake bd for the status menu
 ./test_bd_tui.py --live   # also checks the tree and renders every bead in your own export, read-only
 ./test_bd_tui.py --bd     # also moves a bead through every status change in a throwaway bd database
 ```

@@ -11,7 +11,9 @@ brief that Ben reads and a detail layer that the agent reads. A bead's priority 
 against its epic's MVP, and the brief's `## If skipped` lines say what that MVP loses if the
 bead is never done and why the bead has its priority. Run labels say how Claude runs the
 bead, because an effort size measures human work. A close reason states the result
-itself, so that Ben reviews the result without opening a log. The `bead` skill adds the
+itself, so that Ben reviews the result without opening a log. A decision recorded on a bead
+states its reason beside what was decided, because a decision is often revisited after
+everyone has forgotten why it was made. The `bead` skill adds the
 workspace, the tracker used for other people's issues, and worked examples from real threads.
 
 ## Pick the bead's shape by who reads it
@@ -62,7 +64,7 @@ to the detail. That keeps the brief readable cold and keeps the detail complete.
 | Brief | `## Summary`, first in the description | One to three sentences: the problem in Ben's terms, what the bead changes, and what that unblocks or decides | **Thesis first**; **Give the reason as what the choice buys** |
 | Brief | Priority, and `## If skipped` directly after the summary | P0 to P3 from "Priority ranks a bead against its epic's MVP", and four fixed lines that justify it, as in "State what the goal loses if the bead is skipped" | **Give the reason as what the choice buys** |
 | Brief | `--acceptance` | The deliverable, in one line, and a further line only for what a source asks for, with the source. For an experiment, the result reported against the question it was run to answer. A decision rule joins acceptance only when Ben or the customer set it, with its date, such as "B ships if recall@10 beats the baseline by 0.05 or more (Ben, 3 Mar)" | **End an analysis on the decision** |
-| Brief | `Needs from Ben:` list and the `needs:ben` label | One bullet per question that only Ben can answer, with the options, in the newest dated note or the close reason. Remove the label once he answers | **End on action** |
+| Brief | `Needs from Ben:` list and the `needs:ben` label | One bullet per question that only Ben can answer, with the options, in the newest dated note or the close reason. Remove the label once he answers, and record his answer as a `Decided` line with its reason, as in "Record each decision with its reason" | **End on action** |
 | Brief | Close reason | The result, as in "Close a bead with its result" | **Keep claims checkable** |
 | Detail | `## Context`, `## Already known` | Facts with the commit or date they were true at, and what has been ruled out with its evidence | **Point at evidence** |
 | Detail | `## Location`, `## Verify first` | Files and functions, the directory and venv each command runs from, and the command that shows the problem still exists | **Commands show where they run** |
@@ -312,7 +314,8 @@ fits one context".
 | Which label scheme should the next model train on? | `ben:pair mode:ultrathink` | The scheme is Ben's choice, and comparing the two schemes' results is the hard part |
 
 When unsure between two `ben:` values, pick the one that involves Ben less, and write the
-choice you made as an assumption in a dated note, because every `ben:plan` and `ben:pair` bead
+choice you made as a `Decided (Claude, …)` line, as in "Record each decision with its reason",
+because every `ben:plan` and `ben:pair` bead
 stops work until Ben reads it, and a wrong reversible default costs less than the wait.
 
 ## A thread of work is one epic
@@ -415,6 +418,41 @@ never lists it. The board shows each bullet in the bead's detail. A closed bead 
 awaiting review until
 Ben adds the `reviewed` label with the board's `m` key, or closes the bead himself from its
 status menu, so never add that label yourself.
+
+## Record each decision with its reason
+
+A decision recorded on a bead states why it was made, because decisions are revisited weeks
+later, and only the reason shows whether a decision still holds. A note such as "Ben chose
+12k steps (4 Mar)" records what was decided. A session that later weighs a 24k-step run
+cannot tell from that note whether 12k was chosen for its cost, its margin or a deadline, so
+it has to ask Ben again, and he may not remember. Write each decision on its own line of a
+dated note, led by the word `Decided`, and join its reason to it with `because`. Put nothing
+else on that line, because the board skips the whole line when it looks for questions for
+Ben:
+
+```bash
+bd update <id> --append-notes "<date>: Decided (Ben, chat): reranker B ships at 12k steps over a 24k-step run, because B already beats BM25 by 0.13 recall@10, so a longer run could widen the margin but could not change the decision to ship."
+```
+
+The parenthesis names who decided and where, such as chat, a PR review or a Slack thread with
+its link. The reason names the evidence or the constraint that the decision rests on, such as
+a number, a cost, a client constraint or a date, so that a later reader can check whether the
+evidence or the constraint still holds. When Ben chose between options, name the option that
+he passed over, as in "B over A, because".
+
+| Rule | Why |
+|---|---|
+| Record the reason that Ben gave, in his words where he gave them | Ben's reason is the premise that a later session must test |
+| When Ben accepted a recommendation, such as by answering "1 yes", record the recommendation's reason and write `accepted the recommendation` in the parenthesis | A recommendation that Ben accepted carries its reason with it |
+| Never invent a reason. When Ben gave no reason and accepted no recommendation, write `reason not stated` and the options that he chose between | A guessed reason that reads as Ben's sends a later session to test the wrong premise |
+| When the reason is not stated, ask Ben for it in one line of the chat reply that reports the decision, and keep working while he answers. A guess at the reason may follow `reason not stated`, marked as Claude's reading | Ben can give the reason in a few words while the decision is fresh, and a guess marked as Claude's reading cannot pass for his reason |
+| Put the `Decided` line on the bead that the decision governs, and on the epic as well when the decision changes the epic's scope or acceptance | A session that revisits a decision starts from the bead that the decision governs |
+| A `kind:decision` bead closes with its `Decided` line as its close reason | The board opens a closed bead on its close reason, so Ben reads the decision and its reason first |
+| The `Decided` line records every decision on a bead: Ben's answer to a `Needs from Ben:` item, a change to acceptance, a move into or out of P0, and a default that Claude or `/bead-review` takes for Ben, with `Claude` or `bead-review` as the decider | One lead word makes the records findable: `bd list --all --notes-contains "Decided"` finds the decisions in notes, and `bd list --all -l kind:decision` finds the decision beads, whose `Decided` line is the close reason. The board never counts a `Decided` line as a question for Ben, whatever its reason says |
+| An acceptance line keeps its short source, such as "(Ben, 3 Mar)", and the `Decided` line of the same date holds the reason | Acceptance stays a short list of what done means, so the reason sits in the note beside it |
+| When text elsewhere restates a decision, as a later bead's description can, the text carries the reason in a `because` clause or names the bead that holds the `Decided` line | A decision restated without its reason loses the reason one bead later |
+| Before Claude reopens or reverses a recorded decision, it quotes the `Decided` line and says which part of the reason no longer holds. A decision recorded before this rule often has no `Decided` line and no reason, so Claude quotes the old record and treats its reason as not stated, never as absent | The reason is what a revisit tests, and an old record without a reason means the reason is unknown, not that there was none |
+| A reversal is a new `Decided` line that names the decision that it replaces, with the reversal's own reason | A reversal recorded without its own reason leaves the next revisit with no reason to test |
 
 ## Templates
 
