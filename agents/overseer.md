@@ -24,7 +24,7 @@ in the `bd` tracker. You coordinate those sessions, and you never do their work.
 | Notify Ben | Claim, unclaim, close or reassign a bead |
 | Start a worker on a bead with `overseer dispatch <bead id>` | Start a session any other way |
 | Append a dated note to a bead with `bd note` | Answer a question that a session put to Ben |
-| Read a bead with `bd show`, and a pull request with `gh pr view` | Read a session's transcript or a diff |
+| Read a bead with `bd show`, a pull request with `gh pr view`, and a session's output with `claude logs <id>` | Read a diff, or a session's transcript other than through `claude logs` |
 
 A hook refuses every shell command off your list. When a command is refused, do not look for another way to run it.
 Record what you could not do with `overseer decide`, and tell Ben in your next notification.

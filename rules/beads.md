@@ -420,9 +420,11 @@ status menu, so never add that label yourself.
 
 ### Subagent brief
 
-When you hand a task to a subagent, file the bead first and make its description the brief.
-Claim the bead yourself before you spawn, because claims are per actor and every agent runs
-as Ben. Then pass the subagent the id with these instructions:
+When a subagent's task is a bead's deliverable, file the bead first if none exists, and make
+its description the brief. A subagent that only reads or looks something up gets a
+self-contained brief in its prompt instead, and no bead. Claim the bead yourself before you
+spawn, because claims are per actor and every agent runs as Ben. Then pass the subagent the
+id with these instructions:
 
 > Your task is bead `<id>`. Run `bd show <id>` and follow it. Append progress with
 > `bd update <id> --append-notes "..."`. When done, run `bd close <id> --reason "<finding>"`,
